@@ -180,9 +180,7 @@ export class MtcDefinitionProvider implements vscode.DefinitionProvider {
         const uris = await vscode.workspace.findFiles("**/*.mtc");
         for (const uri of uris) {
             const key = uri.toString();
-            if (seen.has(key)) {
-                continue;
-            }
+            if (seen.has(key)) { continue; }
             const doc = await vscode.workspace.openTextDocument(uri);
             const location = this.findInDocument(doc, word, regex);
             if (location) {
@@ -196,11 +194,28 @@ export class MtcDefinitionProvider implements vscode.DefinitionProvider {
 async function validateWorkspace(diagnosticCollection: vscode.DiagnosticCollection) {
     const diagnosticsMap: Map<string, vscode.Diagnostic[]> = new Map();
 
-    const uris = await vscode.workspace.findFiles("**/*.mtc");
     const definitions = new Set<string>();
 
+    // Collect documents: start with open text documents, then add on-disk .mtc files not already open
     const documents: vscode.TextDocument[] = [];
+    const seen = new Set<string>();
+    for (const doc of vscode.workspace.textDocuments) {
+        if (doc.languageId === 'mtc') {
+            documents.push(doc);
+            seen.add(doc.uri.toString());
+            const processedOpen = stripComments(doc.getText());
+            for (const match of processedOpen.matchAll(/\{ *([A-Za-z0-9_]+) *=/g)) {
+                definitions.add(match[1]);
+            }
+            for (const match of processedOpen.matchAll(/\{ *Nom= *([A-Za-z0-9_]+)/g)) {
+                definitions.add(match[1]);
+            }
+        }
+    }
+
+    const uris = await vscode.workspace.findFiles("**/*.mtc");
     for (const uri of uris) {
+        if (seen.has(uri.toString())) { continue; }
         const doc = await vscode.workspace.openTextDocument(uri);
         documents.push(doc);
 
@@ -249,6 +264,49 @@ async function validateWorkspace(diagnosticCollection: vscode.DiagnosticCollecti
         checkRefs(champRefs);
         checkRefs(champParamRefs);
         checkRefs(champSolRefs);
+
+        // Helper to compute the number of fields in the next list after a given index
+        const countFollowingList = (kind: 'ChampParametre' | 'ChampSolution', fromIndex: number): number | undefined => {
+            const re = new RegExp(`\\{\\s*${kind}\\s*=\\s*([^}]+)\\}`, 'g');
+            re.lastIndex = fromIndex;
+            const found = re.exec(processed);
+            if (!found) { return undefined; }
+            const captured = found[1] || '';
+            const names = captured.split(/\s+/).filter(Boolean);
+            return names.length;
+        };
+
+        // Validate NbChampParametre against following ChampParametre list
+        for (const m of processed.matchAll(/\{\s*NbChampParametre\s*=\s*([0-9]+)\s*\}/g)) {
+            const declared = parseInt(m[1], 10);
+            const idx = m.index ?? 0;
+            const actual = countFollowingList('ChampParametre', idx);
+            if (typeof actual === 'number' && actual !== declared) {
+                const numStart = doc.positionAt(idx + m[0].indexOf(m[1]));
+                const range = new vscode.Range(numStart, numStart.translate(0, m[1].length));
+                diagnostics.push(new vscode.Diagnostic(
+                    range,
+                    `NbChampParametre=${declared} but detected ${actual} in ChampParametre`,
+                    vscode.DiagnosticSeverity.Warning
+                ));
+            }
+        }
+
+        // Validate NbChampSolution against following ChampSolution list
+        for (const m of processed.matchAll(/\{\s*NbChampSolution\s*=\s*([0-9]+)\s*\}/g)) {
+            const declared = parseInt(m[1], 10);
+            const idx = m.index ?? 0;
+            const actual = countFollowingList('ChampSolution', idx);
+            if (typeof actual === 'number' && actual !== declared) {
+                const numStart = doc.positionAt(idx + m[0].indexOf(m[1]));
+                const range = new vscode.Range(numStart, numStart.translate(0, m[1].length));
+                diagnostics.push(new vscode.Diagnostic(
+                    range,
+                    `NbChampSolution=${declared} but detected ${actual} in ChampSolution`,
+                    vscode.DiagnosticSeverity.Warning
+                ));
+            }
+        }
 
         diagnosticsMap.set(doc.uri.toString(), diagnostics);
     }
