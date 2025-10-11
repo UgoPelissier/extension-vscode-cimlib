@@ -7,3 +7,8 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 ## [Unreleased]
 
 - Initial release
+
+## [0.0.2] - 2025-10-11
+
+- Bump extension version to 0.0.2 in manifests
+- No functional changes
