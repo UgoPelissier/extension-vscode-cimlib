@@ -4,6 +4,14 @@ import * as vscode from 'vscode';
 
 const legend = new vscode.SemanticTokensLegend(['parameter', 'class']);
 
+// Helpers to ignore content after '//' comments when analysing files
+const stripLineComment = (line: string) =>
+    line.replace(/\/\/.*$/, match => ' '.repeat(match.length));
+const stripComments = (text: string) =>
+    text.replace(/\/\/.*$/gm, match => ' '.repeat(match.length));
+
+export { stripLineComment, stripComments };
+
 // This method is called when your extension is activated
 export function activate(context: vscode.ExtensionContext) {
     console.log('Congratulations, your extension "cimlib" is now active!');
@@ -65,15 +73,16 @@ class MtcDefinitionProvider implements vscode.DefinitionProvider {
 
         const word = document.getText(wordRange);
         const line = document.lineAt(position.line).text;
+        const lineStripped = stripLineComment(line);
 
-        if (line.includes("{ Modele=")) {
+        if (lineStripped.includes("{ Modele=")) {
             return this.findDefinition(word, new RegExp(`\\{\\s*${word}\\s*=`));
         }
 
         if (
-            line.includes("{ Champ=") ||
-            line.includes("{ ChampParametre=") ||
-            line.includes("{ ChampSolution=")
+            lineStripped.includes("{ Champ=") ||
+            lineStripped.includes("{ ChampParametre=") ||
+            lineStripped.includes("{ ChampSolution=")
         ) {
             return this.findDefinition(word, new RegExp(`\\{\\s*Nom=\\s*${word}`));
         }
@@ -87,8 +96,9 @@ class MtcDefinitionProvider implements vscode.DefinitionProvider {
             const doc = await vscode.workspace.openTextDocument(uri);
             for (let i = 0; i < doc.lineCount; i++) {
                 const text = doc.lineAt(i).text;
-                if (regex.test(text)) {
-                    const pos = new vscode.Position(i, text.indexOf(word));
+                const textStripped = stripLineComment(text);
+                if (regex.test(textStripped)) {
+                    const pos = new vscode.Position(i, textStripped.indexOf(word));
                     return new vscode.Location(uri, pos);
                 }
             }
@@ -109,27 +119,29 @@ async function validateWorkspace(diagnosticCollection: vscode.DiagnosticCollecti
         documents.push(doc);
 
         const text = doc.getText();
+        const processed = stripComments(text);
 
         // Model definitions: { MyModel=
-        for (const match of text.matchAll(/\{ *([A-Za-z0-9_]+) *=/g)) {
+        for (const match of processed.matchAll(/\{ *([A-Za-z0-9_]+) *=/g)) {
             definitions.add(match[1]);
         }
 
         // Parameter definitions: { Nom= MyParameter
-        for (const match of text.matchAll(/\{ *Nom= *([A-Za-z0-9_]+)/g)) {
+        for (const match of processed.matchAll(/\{ *Nom= *([A-Za-z0-9_]+)/g)) {
             definitions.add(match[1]);
         }
     }
 
     for (const doc of documents) {
         const diagnostics: vscode.Diagnostic[] = [];
-        const text = doc.getText();
+    const text = doc.getText();
+    const processed = stripComments(text);
 
-        // References
-        const modeleRefs = [...text.matchAll(/\{ *Modele= *([A-Za-z0-9_]+)/g)];
-        const champRefs = [...text.matchAll(/\{ *Champ= *([A-Za-z0-9_]+)/g)];
-        const champParamRefs = [...text.matchAll(/\{ *ChampParametre= *([A-Za-z0-9_ ]+)/g)];
-        const champSolRefs = [...text.matchAll(/\{ *ChampSolution= *([A-Za-z0-9_ ]+)/g)];
+    // References (comments stripped)
+    const modeleRefs = [...processed.matchAll(/\{ *Modele= *([A-Za-z0-9_]+)/g)];
+    const champRefs = [...processed.matchAll(/\{ *Champ= *([A-Za-z0-9_]+)/g)];
+    const champParamRefs = [...processed.matchAll(/\{ *ChampParametre= *([A-Za-z0-9_ ]+)/g)];
+    const champSolRefs = [...processed.matchAll(/\{ *ChampSolution= *([A-Za-z0-9_ ]+)/g)];
 
         const checkRefs = (refs: RegExpMatchArray[]) => {
             for (const ref of refs) {
@@ -186,12 +198,13 @@ class MtcSemanticTokensProvider implements vscode.DocumentSemanticTokensProvider
             }
         }
 
-        const text = document.getText();
+    const text = document.getText();
+    const processed = stripComments(text);
 
-        const modeleRefs = [...text.matchAll(/\{ *Modele= *([A-Za-z0-9_]+)/g)];
-        const champRefs = [...text.matchAll(/\{ *Champ= *([A-Za-z0-9_]+)/g)];
-        const champParamRefs = [...text.matchAll(/\{ *ChampParametre= *([A-Za-z0-9_ ]+)/g)];
-        const champSolRefs = [...text.matchAll(/\{ *ChampSolution= *([A-Za-z0-9_ ]+)/g)];
+    const modeleRefs = [...processed.matchAll(/\{ *Modele= *([A-Za-z0-9_]+)/g)];
+    const champRefs = [...processed.matchAll(/\{ *Champ= *([A-Za-z0-9_]+)/g)];
+    const champParamRefs = [...processed.matchAll(/\{ *ChampParametre= *([A-Za-z0-9_ ]+)/g)];
+    const champSolRefs = [...processed.matchAll(/\{ *ChampSolution= *([A-Za-z0-9_ ]+)/g)];
 
         const markTokens = (refs: RegExpMatchArray[], tokenType: number) => {
             for (const ref of refs) {
