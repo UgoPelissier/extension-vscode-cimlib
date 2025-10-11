@@ -10,7 +10,39 @@ const stripLineComment = (line: string) =>
 const stripComments = (text: string) =>
     text.replace(/\/\/.*$/gm, match => ' '.repeat(match.length));
 
-export { stripLineComment, stripComments };
+interface ReferenceOccurrence {
+    name: string;
+    index: number;
+    length: number;
+}
+
+const extractReferences = (text: string, regex: RegExp): ReferenceOccurrence[] => {
+    const results: ReferenceOccurrence[] = [];
+    for (const match of text.matchAll(regex)) {
+        if (!match[1]) {
+            continue;
+        }
+        const matchIndex = match.index ?? 0;
+        const captured = match[1];
+        const captureOffset = match[0].indexOf(captured);
+        let cursor = 0;
+        for (const name of captured.split(/\s+/).filter(Boolean)) {
+            const relativeIndex = captured.indexOf(name, cursor);
+            if (relativeIndex === -1) {
+                continue;
+            }
+            results.push({
+                name,
+                index: matchIndex + captureOffset + relativeIndex,
+                length: name.length,
+            });
+            cursor = relativeIndex + name.length;
+        }
+    }
+    return results;
+};
+
+export { stripLineComment, stripComments, extractReferences };
 
 // This method is called when your extension is activated
 export function activate(context: vscode.ExtensionContext) {
@@ -60,7 +92,7 @@ export function activate(context: vscode.ExtensionContext) {
     );
 }
 
-class MtcDefinitionProvider implements vscode.DefinitionProvider {
+export class MtcDefinitionProvider implements vscode.DefinitionProvider {
     async provideDefinition(
         document: vscode.TextDocument,
         position: vscode.Position,
@@ -75,14 +107,34 @@ class MtcDefinitionProvider implements vscode.DefinitionProvider {
         const line = document.lineAt(position.line).text;
         const lineStripped = stripLineComment(line);
 
-        if (lineStripped.includes("{ Modele=")) {
+        const isReferenceLine = (text: string) =>
+            text.includes("{ Modele=") ||
+            text.includes("{ Champ=") ||
+            text.includes("{ ChampParametre=") ||
+            text.includes("{ ChampSolution=");
+
+        let contextLine = lineStripped;
+        if (!isReferenceLine(contextLine)) {
+            for (let i = position.line - 1; i >= 0; i--) {
+                const candidate = stripLineComment(document.lineAt(i).text);
+                if (candidate.includes('}')) {
+                    break;
+                }
+                if (isReferenceLine(candidate)) {
+                    contextLine = candidate;
+                    break;
+                }
+            }
+        }
+
+        if (contextLine.includes("{ Modele=")) {
             return this.findDefinition(word, new RegExp(`\\{\\s*${word}\\s*=`));
         }
 
         if (
-            lineStripped.includes("{ Champ=") ||
-            lineStripped.includes("{ ChampParametre=") ||
-            lineStripped.includes("{ ChampSolution=")
+            contextLine.includes("{ Champ=") ||
+            contextLine.includes("{ ChampParametre=") ||
+            contextLine.includes("{ ChampSolution=")
         ) {
             return this.findDefinition(word, new RegExp(`\\{\\s*Nom=\\s*${word}`));
         }
@@ -90,17 +142,51 @@ class MtcDefinitionProvider implements vscode.DefinitionProvider {
         return undefined;
     }
 
+    private findInDocument(
+        doc: vscode.TextDocument,
+        word: string,
+        regex: RegExp
+    ): vscode.Location | undefined {
+        for (let i = 0; i < doc.lineCount; i++) {
+            const text = doc.lineAt(i).text;
+            const textStripped = stripLineComment(text);
+            if (regex.test(textStripped)) {
+                const column = textStripped.indexOf(word);
+                if (column >= 0) {
+                    const start = new vscode.Position(i, column);
+                    const end = start.translate(0, word.length);
+                    return new vscode.Location(doc.uri, new vscode.Range(start, end));
+                }
+            }
+        }
+        return undefined;
+    }
+
     private async findDefinition(word: string, regex: RegExp): Promise<vscode.Location | undefined> {
+        const seen = new Set<string>();
+
+        for (const doc of vscode.workspace.textDocuments) {
+            const key = doc.uri.toString();
+            if (seen.has(key)) {
+                continue;
+            }
+            seen.add(key);
+            const location = this.findInDocument(doc, word, regex);
+            if (location) {
+                return location;
+            }
+        }
+
         const uris = await vscode.workspace.findFiles("**/*.mtc");
         for (const uri of uris) {
+            const key = uri.toString();
+            if (seen.has(key)) {
+                continue;
+            }
             const doc = await vscode.workspace.openTextDocument(uri);
-            for (let i = 0; i < doc.lineCount; i++) {
-                const text = doc.lineAt(i).text;
-                const textStripped = stripLineComment(text);
-                if (regex.test(textStripped)) {
-                    const pos = new vscode.Position(i, textStripped.indexOf(word));
-                    return new vscode.Location(uri, pos);
-                }
+            const location = this.findInDocument(doc, word, regex);
+            if (location) {
+                return location;
             }
         }
         return undefined;
@@ -134,31 +220,27 @@ async function validateWorkspace(diagnosticCollection: vscode.DiagnosticCollecti
 
     for (const doc of documents) {
         const diagnostics: vscode.Diagnostic[] = [];
-    const text = doc.getText();
-    const processed = stripComments(text);
+        const text = doc.getText();
+        const processed = stripComments(text);
 
-    // References (comments stripped)
-    const modeleRefs = [...processed.matchAll(/\{ *Modele= *([A-Za-z0-9_]+)/g)];
-    const champRefs = [...processed.matchAll(/\{ *Champ= *([A-Za-z0-9_]+)/g)];
-    const champParamRefs = [...processed.matchAll(/\{ *ChampParametre= *([A-Za-z0-9_ ]+)/g)];
-    const champSolRefs = [...processed.matchAll(/\{ *ChampSolution= *([A-Za-z0-9_ ]+)/g)];
+    const modeleRefs = extractReferences(processed, /\{\s*Modele=\s*([A-Za-z0-9_]+)/g);
+    const champRefs = extractReferences(processed, /\{\s*Champ=\s*([A-Za-z0-9_]+)/g);
+    const champParamRefs = extractReferences(processed, /\{\s*ChampParametre=\s*([^}]+)/g);
+    const champSolRefs = extractReferences(processed, /\{\s*ChampSolution=\s*([^}]+)/g);
 
-        const checkRefs = (refs: RegExpMatchArray[]) => {
+        const checkRefs = (refs: ReferenceOccurrence[]) => {
             for (const ref of refs) {
-                const names = ref[1].split(/\s+/).filter(Boolean);
-                for (const name of names) {
-                    if (!definitions.has(name)) {
-                        const startPos = doc.positionAt(ref.index! + ref[0].indexOf(name));
-                        const endPos = startPos.translate(0, name.length);
-                        const range = new vscode.Range(startPos, endPos);
-                        diagnostics.push(
-                            new vscode.Diagnostic(
-                                range,
-                                `Undefined identifier: ${name}`,
-                                vscode.DiagnosticSeverity.Error
-                            )
-                        );
-                    }
+                if (!definitions.has(ref.name)) {
+                    const startPos = doc.positionAt(ref.index);
+                    const endPos = startPos.translate(0, ref.length);
+                    const range = new vscode.Range(startPos, endPos);
+                    diagnostics.push(
+                        new vscode.Diagnostic(
+                            range,
+                            `Undefined identifier: ${ref.name}`,
+                            vscode.DiagnosticSeverity.Error
+                        )
+                    );
                 }
             }
         };
@@ -198,23 +280,19 @@ class MtcSemanticTokensProvider implements vscode.DocumentSemanticTokensProvider
             }
         }
 
-    const text = document.getText();
-    const processed = stripComments(text);
+        const text = document.getText();
+        const processed = stripComments(text);
 
-    const modeleRefs = [...processed.matchAll(/\{ *Modele= *([A-Za-z0-9_]+)/g)];
-    const champRefs = [...processed.matchAll(/\{ *Champ= *([A-Za-z0-9_]+)/g)];
-    const champParamRefs = [...processed.matchAll(/\{ *ChampParametre= *([A-Za-z0-9_ ]+)/g)];
-    const champSolRefs = [...processed.matchAll(/\{ *ChampSolution= *([A-Za-z0-9_ ]+)/g)];
+    const modeleRefs = extractReferences(processed, /\{\s*Modele=\s*([A-Za-z0-9_]+)/g);
+    const champRefs = extractReferences(processed, /\{\s*Champ=\s*([A-Za-z0-9_]+)/g);
+    const champParamRefs = extractReferences(processed, /\{\s*ChampParametre=\s*([^}]+)/g);
+    const champSolRefs = extractReferences(processed, /\{\s*ChampSolution=\s*([^}]+)/g);
 
-        const markTokens = (refs: RegExpMatchArray[], tokenType: number) => {
+        const markTokens = (refs: ReferenceOccurrence[], tokenType: number) => {
             for (const ref of refs) {
-                const names = ref[1].split(/\s+/).filter(Boolean);
-                for (const name of names) {
-                    if (definitions.has(name)) {
-                        const start = document.positionAt(ref.index! + ref[0].indexOf(name));
-                        const length = name.length;
-                        builder.push(start.line, start.character, length, tokenType);
-                    }
+                if (definitions.has(ref.name)) {
+                    const start = document.positionAt(ref.index);
+                    builder.push(start.line, start.character, ref.length, tokenType);
                 }
             }
         };

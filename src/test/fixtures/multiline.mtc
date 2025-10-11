@@ -1,0 +1,17 @@
+{ ChampSolution= Appartient_Inlet   Normal_Inlet
+                 Appartient_Outlet  Normal_Outlet
+                 Appartient_BrC     Normal_BrC
+                 Appartient_Car     Normal_Car
+                 Appartient_Sub     Normal_Sub
+}
+
+{ Nom= Appartient_Inlet }
+{ Nom= Normal_Inlet }
+{ Nom= Appartient_Outlet }
+{ Nom= Normal_Outlet }
+{ Nom= Appartient_BrC }
+{ Nom= Normal_BrC }
+{ Nom= Appartient_Car }
+{ Nom= Normal_Car }
+{ Nom= Appartient_Sub }
+{ Nom= Normal_Sub }
