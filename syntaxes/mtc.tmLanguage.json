@@ -19,10 +19,10 @@
 		"keywords": {
 			"patterns": [{
 				"name": "keyword.general.mtc",
-				"match": "(\\b(Data|M)\\b:|\\b(Type|Data|Nom|Precision|IterMax|Resolution|Preconditionneur|Methode|Implicite|Galerkin|Thermique|PointFixe|EpsRegularisation|Entite|Dimension|Degres|Min|Max|Valeurs|Priorite|OperationsP1|Origine|Axes|NbChampsP1|Numero|Initialise|Operateur|Boucle|Fonction|Forme|Centre|NormaleSortante|Repere|Geometre|NomCompteur|NbChampSolution|NbChampParametre)\\b=)"
+				"match": "(\\b(Data|M)\\b:|\\b(Type|Data|Nom|Precision|IterMax|Resolution|Preconditionneur|Methode|Implicite|Galerkin|Thermique|PointFixe|EpsRegularisation|Entite|Dimension|Degres|Min|Max|Valeurs|Priorite|OperationsP1|Origine|Axes|NbChampsP1|Numero|Initialise|Operateur|Boucle|Fonction|Forme|Centre|NormaleSortante|Repere|Geometre|NomCompteur|NbChampSolution|NbChampParametre|Expr|Vars)\\b=)"
 			},{
 				"name": "keyword.type.mtc",
-				"match": "(\\b(P1_Vecteur_Par|P0_Vecteur_Par|P1_Scalaire_Par|P0_Scalaire_Par|P0_Tenseur_Par|P0_Tenseur_Sym_Par|P1_Tenseur_Par|P1_Tenseur_Sym_Par|P0C_Scalaire_Par|P0C_Vecteur_Par|P0C_Tenseur_Par)\\b|\\b(Champ)\\b:|\\b(Champ|ChampCondition|ChampSolution|ChampParametre|ChampsParametres|ObjetChamp)\\b=)"
+				"match": "(\\b(P1_Vecteur_Par|P0_Vecteur_Par|P1_Scalaire_Par|P0_Scalaire_Par|P0_Tenseur_Par|P0_Tenseur_Sym_Par|P1_Tenseur_Par|P1_Tenseur_Sym_Par|P0C_Scalaire_Par|P0C_Vecteur_Par|P0C_Tenseur_Par|Expression)\\b|\\b(Champ)\\b:|\\b(Champ|ChampCondition|ChampSolution|ChampParametre|ChampsParametres|ObjetChamp)\\b=)"
 			},{
 				"name": "keyword.solveur.mtc",
 				"match": "(\\b(SimplexSolveurFonctionnel|ItemSolveur|SolveurLocal|Solveur)\\b=|\\b(ModeleParticulaire|ModeleFonctionnel|ModeleDeChamps|ModeleElementsFinis|ModeleMaillage|ModeleConstant|ModeleDeModeles|ModeleSortie|ModeleCLSurChamps|ModeleArithmetique|ModeleConditionnel|ModeleDeGeometres|ModeleDeMouvements|ModeleAnalytique|ModeleComportement|ModelePostProcess|ModeleIncremental|ModeleTemporel|ModeleFinSurTemps)\\b)"
