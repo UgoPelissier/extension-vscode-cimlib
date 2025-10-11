@@ -2,7 +2,8 @@
 // Import the module and reference it with the alias vscode in your code below
 import * as vscode from 'vscode';
 
-const legend = new vscode.SemanticTokensLegend(['parameter', 'class']);
+// Token types legend: 0=parameter (existing), 1=class (existing), 2=variable (new for local vars in Expr models)
+const legend = new vscode.SemanticTokensLegend(['parameter', 'class', 'variable']);
 
 // Helpers to ignore content after '//' comments when analysing files
 const stripLineComment = (line: string) =>
@@ -44,6 +45,92 @@ const extractReferences = (text: string, regex: RegExp): ReferenceOccurrence[] =
 
 export { stripLineComment, stripComments, extractReferences };
 
+// Mask strings and numeric literals (incl. scientific notation) by replacing them with spaces
+// This helps identifier scanning avoid false positives like 'e3' in 1.23e3 or names inside strings.
+export function maskStringsAndNumbers(text: string): string {
+    let out = '';
+    let i = 0;
+    let inString = false;
+    let escape = false;
+    const pushSpaces = (count: number) => { out += ' '.repeat(count); };
+    const isDigit = (c: string) => c >= '0' && c <= '9';
+    const isIdentChar = (c: string) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c === '_';
+    while (i < text.length) {
+        const ch = text[i];
+        if (escape) {
+            // Inside string, previous char was a backslash
+            out += ' ';
+            escape = false;
+            i++;
+            continue;
+        }
+        if (inString) {
+            if (ch === '\\') { escape = true; }
+            else if (ch === '"') { inString = false; }
+            out += ' ';
+            i++;
+            continue;
+        }
+        if (ch === '"') {
+            inString = true;
+            out += ' ';
+            i++;
+            continue;
+        }
+        // Detect number: (digits[.digits]? | .digits) ( [eE][+-]?digits )?
+        const start = i;
+        let j = i;
+        let sawDigits = false;
+        const prev = i > 0 ? text[i - 1] : '';
+        const canStartNumberHere = !isIdentChar(prev);
+        // Case 1: leading digits
+        if (canStartNumberHere) {
+            while (j < text.length && isDigit(text[j])) { j++; sawDigits = true; }
+        }
+        // Optional fractional
+        if (j < text.length && text[j] === '.' && canStartNumberHere) {
+            let k = j + 1;
+            let fracDigits = 0;
+            while (k < text.length && isDigit(text[k])) { k++; fracDigits++; }
+            if (fracDigits > 0 || sawDigits) {
+                j = k; sawDigits = true;
+            }
+        } else if (!sawDigits && ch === '.' && canStartNumberHere && i + 1 < text.length && isDigit(text[i + 1])) {
+            // Case 2: starts with dot then digits
+            j = i + 2;
+            while (j < text.length && isDigit(text[j])) { j++; }
+            sawDigits = true;
+        }
+        if (sawDigits) {
+            // Optional exponent
+            if (j < text.length && (text[j] === 'e' || text[j] === 'E')) {
+                let k = j + 1;
+                if (k < text.length && (text[k] === '+' || text[k] === '-')) { k++; }
+                let expDigits = 0;
+                while (k < text.length && isDigit(text[k])) { k++; expDigits++; }
+                // Ensure not followed immediately by an identifier char (to avoid masking in cases like e2Var)
+                const after = k < text.length ? text[k] : '';
+                if (expDigits > 0) { j = k; }
+                if (isIdentChar(after)) {
+                    // This would blend into an identifier; do not mask as a number here.
+                    j = start; // cancel masking
+                    sawDigits = false;
+                }
+            }
+        }
+        if (j > start) {
+            // We found a number token spanning [start, j)
+            pushSpaces(j - start);
+            i = j;
+            continue;
+        }
+        // default: copy single char
+        out += ch;
+        i++;
+    }
+    return out;
+}
+
 let alreadyActivated = false;
 
 // This method is called when your extension is activated
@@ -59,7 +146,10 @@ export function activate(context: vscode.ExtensionContext) {
     });
 
     const provider = new MtcDefinitionProvider();
-    const selector: vscode.DocumentSelector = { scheme: 'file', language: 'mtc' };
+    const selector: vscode.DocumentSelector = [
+        { scheme: 'file', language: 'mtc' },
+        { scheme: 'untitled', language: 'mtc' }
+    ];
 
     context.subscriptions.push(
         vscode.languages.registerDefinitionProvider(selector, provider)
@@ -151,6 +241,46 @@ export class MtcDefinitionProvider implements vscode.DefinitionProvider {
             contextLine.includes("{ ChampSolution=")
         ) {
             return this.findDefinition(word, new RegExp(`\\{\\s*Nom=\\s*${word}`));
+        }
+
+        // Vars RHS field reference: inside a Vars block and current line is an assignment
+        // e.g., { BN = BordNoeud } -> link BordNoeud to its { Nom= BordNoeud }
+        const fullText = document.getText();
+        const processedDoc = stripComments(fullText);
+        const offset = document.offsetAt(position);
+        const findBlockContent = (src: string, openIndex: number): { content: string; end: number } | undefined => {
+            let depth = 0;
+            let inString = false;
+            let escape = false;
+            let start = -1;
+            for (let i = openIndex; i < src.length; i++) {
+                const ch = src[i];
+                if (escape) { escape = false; continue; }
+                if (ch === '\\') { escape = true; continue; }
+                if (ch === '"') { inString = !inString; continue; }
+                if (inString) { continue; }
+                if (ch === '{') { depth++; if (depth === 1) { start = i + 1; } }
+                else if (ch === '}') { depth--; if (depth === 0) { return { content: src.slice(start, i), end: i }; } }
+            }
+            return undefined;
+        };
+        const isInsideNamedBlock = (name: string) => {
+            const re = new RegExp(`\\{\\s*${name}\\s*=`, 'g');
+            let m: RegExpExecArray | null;
+            while ((m = re.exec(processedDoc)) !== null) {
+                const open = m.index;
+                const blk = findBlockContent(processedDoc, open);
+                if (!blk) { break; }
+                if (offset > open && offset <= blk.end) { return true; }
+                re.lastIndex = blk.end + 1;
+            }
+            return false;
+        };
+        if (isInsideNamedBlock('Vars')) {
+            const assignMatch = stripLineComment(line).match(/\{\s*[A-Za-z0-9_]+\s*(?:\[[^\]]+\]\s*)*=\s*([A-Za-z0-9_]+)\s*\}/);
+            if (assignMatch && assignMatch[1] === word) {
+                return this.findDefinition(word, new RegExp(`\\{\\s*Nom=\\s*${word}`));
+            }
         }
 
         return undefined;
@@ -279,6 +409,124 @@ async function validateWorkspace(diagnosticCollection: vscode.DiagnosticCollecti
         checkRefs(champParamRefs);
         checkRefs(champSolRefs);
 
+        // Local variables diagnostics inside Expression models
+        const builtins = new Set<string>([
+            'sin','cos','tan','asin','acos','atan','sinh','cosh','tanh',
+            'exp','log','ln','sqrt','abs','min','max','floor','ceil','round','pow',
+            'pi','Pi','PI','e','E', 'true', 'false', 'True', 'False'
+        ]);
+        // Default identifiers available in expressions and not redefinable
+        const defaultIdentifiers = new Set<string>(['x']);
+
+        // Utility: from an index at a '{', return content inside matching braces and end index (inclusive)
+        const findBlockContent = (src: string, openIndex: number): { content: string; end: number } | undefined => {
+            let depth = 0;
+            let inString = false;
+            let escape = false;
+            let start = -1;
+            for (let i = openIndex; i < src.length; i++) {
+                const ch = src[i];
+                if (escape) { escape = false; continue; }
+                if (ch === '\\') { escape = true; continue; }
+                if (ch === '"') { inString = !inString; continue; }
+                if (inString) { continue; }
+                if (ch === '{') {
+                    depth++;
+                    if (depth === 1) {
+                        start = i + 1; // after '{'
+                    }
+                } else if (ch === '}') {
+                    depth--;
+                    if (depth === 0) {
+                        const end = i; // index of matching '}'
+                        const content = src.slice(start, end);
+                        return { content, end };
+                    }
+                }
+            }
+            return undefined;
+        };
+
+        // Sequentially scan Vars and Expr sibling blocks, assuming usual order Vars then Expr
+        const blockHeaderRe = /\{\s*(Vars|Expr)\s*=/g;
+        let lastVars: Set<string> = new Set();
+        let m: RegExpExecArray | null;
+        while ((m = blockHeaderRe.exec(processed)) !== null) {
+            const kind = m[1];
+            const openBraceIndex = m.index;
+            const block = findBlockContent(processed, openBraceIndex);
+            if (!block) { continue; }
+            const { content, end } = block;
+            if (kind === 'Vars') {
+                // Collect LHS names defined in Vars
+                lastVars = new Set<string>();
+                for (const mm of content.matchAll(/\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]+\]\s*)*=\s*[^}]*\}/g)) {
+                    const name = mm[1];
+                    if (!name) { continue; }
+                    // Forbid redefining default identifiers in Vars
+                    if (defaultIdentifiers.has(name)) {
+                        const absIndex = openBraceIndex + 1 + (mm.index ?? 0) + mm[0].indexOf(name);
+                        const startPos = doc.positionAt(absIndex);
+                        const range = new vscode.Range(startPos, startPos.translate(0, name.length));
+                        diagnostics.push(new vscode.Diagnostic(
+                            range,
+                            `Cannot redefine default identifier: ${name}`,
+                            vscode.DiagnosticSeverity.Error
+                        ));
+                        continue;
+                    }
+                    lastVars.add(name);
+                }
+            } else if (kind === 'Expr') {
+                // Walk assignments in order, check RHS tokens against local and global definitions
+                const localSet = new Set<string>(lastVars);
+                for (const mm of content.matchAll(/\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]+\]\s*)*=\s*([^}]*)\}/g)) {
+                    const lhs = mm[1];
+                    const rhs = mm[2] ?? '';
+                    const rhsMasked = maskStringsAndNumbers(rhs);
+                    // Tokenize RHS identifiers
+                    for (const tm of rhsMasked.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) {
+                        const name = tm[0];
+                        if (builtins.has(name) || defaultIdentifiers.has(name)) { continue; }
+                        // Ignore boolean ops written as words
+                        if (/^(and|or|not)$/i.test(name)) { continue; }
+                        if (!localSet.has(name)) {
+                            // Compute absolute position
+                            const relativeIndexInBlock = mm.index! + mm[0].indexOf(rhs) + (tm.index ?? 0);
+                            const absoluteIndex = openBraceIndex + 1 + relativeIndexInBlock; // +1 after '{'
+                            const startPos = doc.positionAt(absoluteIndex);
+                            const range = new vscode.Range(startPos, startPos.translate(0, name.length));
+                            diagnostics.push(new vscode.Diagnostic(
+                                range,
+                                `Undefined variable in current expression: ${name}`,
+                                vscode.DiagnosticSeverity.Error
+                            ));
+                        }
+                    }
+                    // After checking, LHS becomes available for subsequent expressions
+                    if (lhs) {
+                        // Forbid redefining default identifiers in Expr
+                        if (defaultIdentifiers.has(lhs)) {
+                            const absIndex = openBraceIndex + 1 + (mm.index ?? 0) + mm[0].indexOf(lhs);
+                            const startPos = doc.positionAt(absIndex);
+                            const range = new vscode.Range(startPos, startPos.translate(0, lhs.length));
+                            diagnostics.push(new vscode.Diagnostic(
+                                range,
+                                `Cannot redefine default identifier: ${lhs}`,
+                                vscode.DiagnosticSeverity.Error
+                            ));
+                        } else {
+                            localSet.add(lhs);
+                        }
+                    }
+                }
+                // Reset vars after an Expr block; next model will set its own Vars
+                lastVars = new Set();
+            }
+            // Advance regex index to after block end to continue scanning
+            blockHeaderRe.lastIndex = end + 1;
+        }
+
         // Helper to compute the number of fields in the next list after a given index
         const countFollowingList = (kind: 'ChampParametre' | 'ChampSolution', fromIndex: number): number | undefined => {
             const re = new RegExp(`\\{\\s*${kind}\\s*=\\s*([^}]+)\\}`, 'g');
@@ -352,8 +600,8 @@ class MtcSemanticTokensProvider implements vscode.DocumentSemanticTokensProvider
             }
         }
 
-        const text = document.getText();
-        const processed = stripComments(text);
+    const text = document.getText();
+    const processed = stripComments(text);
 
     const modeleRefs = extractReferences(processed, /\{\s*Modele=\s*([A-Za-z0-9_]+)/g);
     const champRefs = extractReferences(processed, /\{\s*Champ=\s*([A-Za-z0-9_]+)/g);
@@ -373,6 +621,98 @@ class MtcSemanticTokensProvider implements vscode.DocumentSemanticTokensProvider
         markTokens(champRefs, 0); // parameter
         markTokens(champParamRefs, 0);
         markTokens(champSolRefs, 0);
+
+        // Highlight local variables in Vars and Expr blocks
+        const varTokenType = 2; // variable
+        const blockHeaderRe = /\{\s*(Vars|Expr)\s*=/g;
+        const findBlockContent = (src: string, openIndex: number): { content: string; end: number } | undefined => {
+            let depth = 0;
+            let inString = false;
+            let escape = false;
+            let start = -1;
+            for (let i = openIndex; i < src.length; i++) {
+                const ch = src[i];
+                if (escape) { escape = false; continue; }
+                if (ch === '\\') { escape = true; continue; }
+                if (ch === '"') { inString = !inString; continue; }
+                if (inString) { continue; }
+                if (ch === '{') {
+                    depth++;
+                    if (depth === 1) { start = i + 1; }
+                } else if (ch === '}') {
+                    depth--;
+                    if (depth === 0) {
+                        return { content: src.slice(start, i), end: i };
+                    }
+                }
+            }
+            return undefined;
+        };
+        const builtins = new Set<string>([
+            'sin','cos','tan','asin','acos','atan','sinh','cosh','tanh',
+            'exp','log','ln','sqrt','abs','min','max','floor','ceil','round','pow',
+            'pi','Pi','PI','e','E', 'true', 'false', 'True', 'False'
+        ]);
+        const defaultIdentifiers = new Set<string>(['x']);
+
+        let m: RegExpExecArray | null;
+        let lastVars: Set<string> = new Set();
+        while ((m = blockHeaderRe.exec(processed)) !== null) {
+            const kind = m[1];
+            const openBraceIndex = m.index;
+            const block = findBlockContent(processed, openBraceIndex);
+            if (!block) { continue; }
+            const { content, end } = block;
+            if (kind === 'Vars') {
+                lastVars = new Set<string>();
+                for (const mm of content.matchAll(/\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]+\]\s*)*=\s*[^}]*\}/g)) {
+                    const name = mm[1];
+                    if (!name || defaultIdentifiers.has(name)) { continue; }
+                    lastVars.add(name);
+                    // highlight LHS
+                    const absIndex = openBraceIndex + 1 + (mm.index ?? 0) + mm[0].indexOf(name);
+                    const pos = document.positionAt(absIndex);
+                    builder.push(pos.line, pos.character, name.length, varTokenType);
+                }
+                // Additionally, highlight simple RHS identifiers (fields) as parameters if they exist globally
+                for (const mm of content.matchAll(/\{\s*[A-Za-z_][A-Za-z0-9_]*\s*(?:\[[^\]]+\]\s*)*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}/g)) {
+                    const rhs = mm[1];
+                    if (!rhs) { continue; }
+                    if (definitions.has(rhs)) {
+                        const absIndex = openBraceIndex + 1 + (mm.index ?? 0) + mm[0].lastIndexOf(rhs);
+                        const pos = document.positionAt(absIndex);
+                        builder.push(pos.line, pos.character, rhs.length, 0); // parameter token
+                    }
+                }
+            } else if (kind === 'Expr') {
+                const localSet = new Set<string>(lastVars);
+                for (const mm of content.matchAll(/\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]+\]\s*)*=\s*([^}]*)\}/g)) {
+                    const lhs = mm[1];
+                    const rhs = mm[2] ?? '';
+                    const rhsMasked = maskStringsAndNumbers(rhs);
+                    // highlight LHS
+                    if (lhs && !defaultIdentifiers.has(lhs)) {
+                        const absIndex = openBraceIndex + 1 + mm.index! + mm[0].indexOf(lhs);
+                        const pos = document.positionAt(absIndex);
+                        builder.push(pos.line, pos.character, lhs.length, varTokenType);
+                    }
+                    // highlight RHS references that are local vars
+                    for (const tm of rhsMasked.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) {
+                        const name = tm[0];
+                        if (builtins.has(name) || defaultIdentifiers.has(name) || /^(and|or|not)$/i.test(name)) { continue; }
+                        if (localSet.has(name)) {
+                            const rel = mm.index! + mm[0].indexOf(rhs) + (tm.index ?? 0);
+                            const absIndex = openBraceIndex + 1 + rel;
+                            const pos = document.positionAt(absIndex);
+                            builder.push(pos.line, pos.character, name.length, varTokenType);
+                        }
+                    }
+                    if (lhs && !defaultIdentifiers.has(lhs)) { localSet.add(lhs); }
+                }
+                lastVars = new Set();
+            }
+            blockHeaderRe.lastIndex = end + 1;
+        }
 
         return builder.build();
     }
@@ -508,7 +848,8 @@ function formatMtcText(text: string, options?: vscode.FormattingOptions): string
         if (!pieces[i].isAlignCandidate) {
             // Compose directly
             const { indent, code, comment, spaceBeforeComment } = pieces[i];
-            const composed = indent + code + (comment ? (spaceBeforeComment ? ' ' : '') + comment : '');
+            const needsSpaceBeforeComment = comment && code.trim().length > 0 && spaceBeforeComment;
+            const composed = indent + code + (comment ? (needsSpaceBeforeComment ? ' ' : '') + comment : '');
             out.push(composed);
             i++;
             continue;
@@ -533,7 +874,8 @@ function formatMtcText(text: string, options?: vscode.FormattingOptions): string
         if (count <= 0) {
             // Nothing to align, just output as-is
             for (const p of group) {
-                out.push(p.indent + p.code + (p.comment ? (p.spaceBeforeComment ? ' ' : '') + p.comment : ''));
+                const needsSpaceBeforeComment = p.comment && p.code.trim().length > 0 && p.spaceBeforeComment;
+                out.push(p.indent + p.code + (p.comment ? (needsSpaceBeforeComment ? ' ' : '') + p.comment : ''));
             }
             i = j;
             continue;
@@ -579,7 +921,8 @@ function formatMtcText(text: string, options?: vscode.FormattingOptions): string
             const p = group[gi];
             const tail = p.code.slice(cursors[gi]);
             const rebuilt = rebuiltArr[gi] + tail;
-            const composed = p.indent + rebuilt + (p.comment ? (p.spaceBeforeComment ? ' ' : '') + p.comment : '');
+        const needsSpaceBeforeComment = p.comment && rebuilt.trim().length > 0 && p.spaceBeforeComment;
+        const composed = p.indent + rebuilt + (p.comment ? (needsSpaceBeforeComment ? ' ' : '') + p.comment : '');
             out.push(composed);
         }
 
@@ -645,8 +988,16 @@ function normalizeCodeSegment(code: string, opts?: { equalsMode?: EqualsMode }):
             continue;
         }
         if (!inString && ch === '=') {
-            if (equalsMode === 'both-sides') {
-                // Exactly one space before and after '='
+            const lastNonSpace = (() => {
+                for (let k = out.length - 1; k >= 0; k--) {
+                    const c = out.charAt(k);
+                    if (c !== ' ' && c !== '\t') { return c; }
+                }
+                return '';
+            })();
+            const isComparator = lastNonSpace === '>' || lastNonSpace === '<' || lastNonSpace === '!' || lastNonSpace === '=';
+            if (equalsMode === 'both-sides' && !isComparator) {
+                // Exactly one space before and after assignment '='
                 out = out.replace(/[ \t]+$/g, '');
                 if (out.length === 0 || !/[ \t]$/.test(out)) {
                     out += ' ';
@@ -654,6 +1005,13 @@ function normalizeCodeSegment(code: string, opts?: { equalsMode?: EqualsMode }):
                 out += '=';
                 while (i + 1 < code.length && /[ \t]/.test(code[i + 1])) { i++; }
                 out += ' ';
+                continue;
+            } else if (isComparator) {
+                // Glue comparator pairs like ">=", "<=", "==", "!=" without inserting spaces between the two chars
+                // Remove any spaces immediately before '=' to glue previous operator
+                out = out.replace(/[ \t]+$/g, '');
+                out += '=';
+                // Do not force a space after; preserve following spaces (collapsed later if multiple)
                 continue;
             } else {
                 // Default: no space before '=', exactly one space after
